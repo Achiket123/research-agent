@@ -1,0 +1,13 @@
+.env
+venv
+
+__pycache__
+
+*.zip
+code_context.txt
+.venv/
+.context_cache/
+PRD.md
+node_modules/
+
+*.pdf

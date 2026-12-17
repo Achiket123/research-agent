@@ -1,0 +1,280 @@
+name: market-research-stack
+
+# Shared settings reused across the firecrawl containers
+x-firecrawl-env: &firecrawl-env
+  REDIS_URL: redis://firecrawl-redis:6379
+  REDIS_RATE_LIMIT_URL: redis://firecrawl-redis:6379
+  NUQ_RABBITMQ_URL: amqp://firecrawl-rabbitmq:5672
+  PLAYWRIGHT_MICROSERVICE_URL: http://firecrawl-playwright:3000/scrape
+  POSTGRES_USER: ${FIRECRAWL_POSTGRES_USER:-postgres}
+  POSTGRES_PASSWORD: ${FIRECRAWL_POSTGRES_PASSWORD:-postgres}
+  POSTGRES_DB: ${FIRECRAWL_POSTGRES_DB:-postgres}
+  POSTGRES_HOST: firecrawl-queue-db
+  POSTGRES_PORT: 5432
+  USE_DB_AUTHENTICATION: "false"
+  SELF_HOSTED: "true"
+  BLOCK_MEDIA: "true"
+  SKIP_TLD_CHECK: "true"
+  DISABLE_RAM_CHECK: "true"
+  RAM_CHECK_DISABLE: "true"
+  MAX_RAM_PERCENTAGE: "0.99"
+  NUM_WORKERS_PER_QUEUE: ${FIRECRAWL_WORKERS:-2}
+  CRAWL_CONCURRENT_REQUESTS: ${FIRECRAWL_CRAWL_CONCURRENCY:-4}
+  MAX_CONCURRENT_JOBS: ${FIRECRAWL_MAX_JOBS:-4}
+  BROWSER_POOL_SIZE: ${FIRECRAWL_BROWSER_POOL:-4}
+  SEARXNG_ENDPOINT: http://searxng:8080
+  LOGGING_LEVEL: ${FIRECRAWL_LOG_LEVEL:-info}
+
+
+services:
+
+
+  # ---- Internal Object Storage (MinIO) ----
+  minio:
+    image: minio/minio:latest
+    command: server /data --console-address ":9001"
+    environment:
+      MINIO_ROOT_USER: ${S3_ACCESS_KEY:-minioadmin}
+      MINIO_ROOT_PASSWORD: ${S3_SECRET_KEY:-minioadmin}
+    volumes:
+      - minio_data:/data
+    networks:
+      - backend
+    restart: unless-stopped
+
+  # ---- Firecrawl scraping stack (Internal Only) ----
+  firecrawl-redis:
+    image: redis:7-alpine
+    command: redis-server --bind 0.0.0.0
+    networks:
+      - backend
+    restart: unless-stopped
+
+  firecrawl-rabbitmq:
+    image: rabbitmq:3-management
+    networks:
+      - backend
+    healthcheck:
+      test: ["CMD", "rabbitmq-diagnostics", "-q", "check_running"]
+      interval: 5s
+      timeout: 5s
+      retries: 3
+      start_period: 5s
+    restart: unless-stopped
+
+  firecrawl-queue-db:
+    build:
+      context: https://github.com/firecrawl/firecrawl.git#main:apps/nuq-postgres
+    command: postgres -c cron.database_name=${FIRECRAWL_POSTGRES_DB:-postgres}
+    environment:
+      POSTGRES_USER: ${FIRECRAWL_POSTGRES_USER:-postgres}
+      POSTGRES_PASSWORD: ${FIRECRAWL_POSTGRES_PASSWORD:-postgres}
+      POSTGRES_DB: ${FIRECRAWL_POSTGRES_DB:-postgres}
+    volumes:
+      - firecrawl_queue_data:/var/lib/postgresql/data
+    networks:
+      - backend
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${FIRECRAWL_POSTGRES_USER:-postgres}"]
+      interval: 5s
+      timeout: 5s
+      retries: 5
+      start_period: 10s
+    restart: unless-stopped
+
+  firecrawl-playwright:
+    image: ghcr.io/firecrawl/playwright-service:latest
+    environment:
+      PORT: 3000
+      MAX_CONCURRENT_PAGES: ${FIRECRAWL_CRAWL_CONCURRENCY:-10}
+      BLOCK_MEDIA: "true"
+      PAGE_TIMEOUT: "30000"
+    networks:
+      - backend
+    cpus: 2.0
+    mem_limit: 4G
+    restart: unless-stopped
+
+  firecrawl-api:
+    image: ghcr.io/firecrawl/firecrawl
+    environment:
+      <<: *firecrawl-env
+      HOST: "0.0.0.0"
+      PORT: 3002
+      ENV: local
+    depends_on:
+      firecrawl-redis:
+        condition: service_started
+      firecrawl-playwright:
+        condition: service_started
+      firecrawl-rabbitmq:
+        condition: service_healthy
+      firecrawl-queue-db:
+        condition: service_healthy
+    networks:
+      - backend
+    cpus: 4.0
+    mem_limit: 8G
+    restart: unless-stopped
+
+  tika:
+    image: apache/tika:latest-full
+    networks:
+      - backend
+    mem_limit: 4G
+    restart: unless-stopped
+
+  searxng:
+    image: searxng/searxng:latest
+    volumes:
+      - ./searxng:/etc/searxng:rw
+    environment:
+      SEARXNG_BASE_URL: http://searxng:8080/
+    networks:
+      - backend
+    restart: unless-stopped
+
+
+
+  browserless:
+    image: browserless/chrome:latest
+    environment:
+      CONCURRENT: 10
+      TIMEOUT: 120000
+      TOKEN: "dev-token"
+      HOST: "0.0.0.0"
+    networks:
+      - backend
+    mem_limit: 2G
+    restart: unless-stopped
+
+  # ---- Application Database (pgvector enabled) ----
+  research-db:
+    image: pgvector/pgvector:pg16
+    environment:
+      POSTGRES_USER: ${RESEARCH_DB_USER:-research}
+      POSTGRES_PASSWORD: ${RESEARCH_DB_PASSWORD:-research}
+      POSTGRES_DB: ${RESEARCH_DB_NAME:-market_research}
+    volumes:
+      - research_db_data:/var/lib/postgresql/data
+    networks:
+      - backend
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${RESEARCH_DB_USER:-research} -d ${RESEARCH_DB_NAME:-market_research}"]
+      interval: 5s
+      timeout: 5s
+      retries: 5
+    restart: unless-stopped
+
+  # ---- FastAPI Backend API Server ----
+  api:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    command: uvicorn server:app --host 0.0.0.0 --port 8000
+    env_file:
+      - .env
+    environment:
+      - GROQ_API_KEY=${GROQ_API_KEY}
+      - RESEARCH_DB_HOST=research-db
+      - RESEARCH_DB_PORT=5432
+      - RESEARCH_DB_USER=${RESEARCH_DB_USER:-research}
+      - RESEARCH_DB_PASSWORD=${RESEARCH_DB_PASSWORD:-research}
+      - RESEARCH_DB_NAME=${RESEARCH_DB_NAME:-market_research}
+      - REDIS_URL=redis://firecrawl-redis:6379/0
+      - S3_ENDPOINT_URL=http://minio:9000
+      - FIRECRAWL_API_URL=http://firecrawl-api:3002
+      - SEARXNG_URL=http://searxng:8080
+      - TIKA_URL=http://tika:9998
+    ports:
+      - "8000:8000"
+    depends_on:
+      research-db:
+        condition: service_healthy
+      firecrawl-redis:
+        condition: service_started
+    networks:
+      - backend
+    restart: unless-stopped
+
+  # ---- RQ Job Worker Container ----
+  worker:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    command: python worker.py
+    env_file:
+      - .env
+    environment:
+      - PYTHONUNBUFFERED=1
+      - GROQ_API_KEY=${GROQ_API_KEY}
+      - RESEARCH_DB_HOST=research-db
+      - RESEARCH_DB_PORT=5432
+      - RESEARCH_DB_USER=${RESEARCH_DB_USER:-research}
+      - RESEARCH_DB_PASSWORD=${RESEARCH_DB_PASSWORD:-research}
+      - RESEARCH_DB_NAME=${RESEARCH_DB_NAME:-market_research}
+      - REDIS_URL=redis://firecrawl-redis:6379/0
+      - S3_ENDPOINT_URL=http://minio:9000
+      - FIRECRAWL_API_URL=http://firecrawl-api:3002
+      - SEARXNG_URL=http://searxng:8080
+      - TIKA_URL=http://tika:9998
+    depends_on:
+      research-db:
+        condition: service_healthy
+      firecrawl-redis:
+        condition: service_started
+    networks:
+      - backend
+    restart: unless-stopped
+
+  # ---- Watchdog Daemon Container ----
+  watchdog:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    command: python watchdog.py
+    env_file:
+      - .env
+    environment:
+      - RESEARCH_DB_HOST=research-db
+      - RESEARCH_DB_PORT=5432
+      - RESEARCH_DB_USER=${RESEARCH_DB_USER:-research}
+      - RESEARCH_DB_PASSWORD=${RESEARCH_DB_PASSWORD:-research}
+      - RESEARCH_DB_NAME=${RESEARCH_DB_NAME:-market_research}
+      - REDIS_URL=redis://firecrawl-redis:6379/0
+    depends_on:
+      research-db:
+        condition: service_healthy
+      firecrawl-redis:
+        condition: service_started
+    networks:
+      - backend
+    restart: unless-stopped
+
+  # ---- Next.js Web Frontend Container ----
+  frontend:
+    build:
+      context: ./frontend
+      dockerfile: Dockerfile
+      args:
+        BACKEND_URL: http://api:8000
+    ports:
+      - "3000:3000"
+    env_file:
+      - .env
+    environment:
+      - BACKEND_URL=http://api:8000
+    depends_on:
+      - api
+    networks:
+      - backend
+    restart: unless-stopped
+
+networks:
+  backend:
+    driver: bridge
+
+volumes:
+  firecrawl_queue_data:
+  research_db_data:
+  minio_data:
